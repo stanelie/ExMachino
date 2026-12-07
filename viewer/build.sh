@@ -127,6 +127,32 @@ cp "$PROJ/Resources/Info.plist" "$APP/Contents/Info.plist"
 echo "==> Version $VERSION"
 cp "$PROJ/Resources/AppIcon.icns" "$RES/"
 
+# Signing must be the LAST step: lipo, the PlistBuddy version stamp, install_name_tool and
+# the icon copy all mutate the bundle, and any of them invalidates a signature made before
+# them. The bundle used to ship unsigned, which worked only on machines that had already
+# built or run it:
+#   - lipo strips the ad-hoc signature the linker gives each arm64 slice, and unsigned arm64
+#     code will not run at all on Apple Silicon;
+#   - a bundle downloaded from a release is quarantined, and Gatekeeper rejects an unsigned
+#     one outright;
+#   - TCC keys permissions (Local Network, needed for mDNS discovery, and therefore for the
+#     app to find any phone) to a code identity. An unsigned app has none, so the grant does
+#     not stick — the app launches and silently discovers nothing.
+# Nested code is signed before the bundle that contains it, which is why --deep is not used.
+# SIGN_ID can be set to a Developer ID to produce a distributable build; the default "-" is
+# an ad-hoc signature, which is enough for everything above except Gatekeeper on download.
+SIGN_ID="${SIGN_ID:--}"
+echo "==> Signing (${SIGN_ID})"
+# Strictly inside-out, innermost Mach-O first. Signing a bundle validates the code nested
+# inside it, so signing Syphon.framework (or Versions/A) while its own binary is unsigned
+# fails with "code object is not signed at all / In subcomponent: .../Versions/A/Syphon",
+# which reads like a verification error rather than an ordering mistake.
+codesign --force --sign "$SIGN_ID" "$FW/Syphon.framework/Versions/A/Syphon"
+codesign --force --sign "$SIGN_ID" "$FW/Syphon.framework/Versions/A"
+codesign --force --sign "$SIGN_ID" "$FW/libndi.dylib"
+codesign --force --sign "$SIGN_ID" "$APP"
+codesign --verify --deep --strict "$APP" || { echo "!! signature failed to verify" >&2; exit 1; }
+
 echo ""
 lipo -info "$MACOS/EpocCamViewer"
 echo "✓  Built: $APP"

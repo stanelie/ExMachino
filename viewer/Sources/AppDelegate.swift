@@ -237,10 +237,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setNDI(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: Self.kNDIKey)
+        var ndiFailed: [String] = []
         if on {
             for slot in CameraSlot.allCases where ndiSink(slot) == nil {
                 guard let b = NDIBridge(name: slot.syphonName) else {
                     NSLog("EpocCam[%@]: NDI sender could not be created", slot.label)
+                    ndiFailed.append(slot.label)
                     continue
                 }
                 ndiQueues[slot] = DispatchQueue(label: "epoccam.ndi.\(slot.label)", qos: .userInitiated)
@@ -251,6 +253,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             tearDownNDI(completion: nil)
+        }
+        if !ndiFailed.isEmpty {
+            reportLibraryFailure(
+                "NDI output unavailable",
+                "Could not create the NDI sender(s) for camera \(ndiFailed.joined(separator: ", ")).\n\n"
+                + "This usually means the NDI runtime could not be loaded. Syphon output is "
+                + "unaffected and continues to work.")
         }
         NSLog("EpocCam: NDI output %@", on ? "ON" : "OFF")
         syncOutputMenu()
@@ -870,9 +879,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Pipeline
 
+    // A library that fails to load used to be invisible. Syphon is the entire point of this
+    // app — if its server cannot be created the window still shows video from the phones, so
+    // everything looks healthy while Millumin receives nothing. That is the worst way to
+    // discover a problem, and it cost an evening on a Mac that had never run the app before.
+    private func reportLibraryFailure(_ title: String, _ detail: String) {
+        NSLog("EpocCam: LIBRARY FAILURE — %@: %@", title, detail)
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
     private func startPipeline() {
+        var failedSyphon: [String] = []
         for slot in CameraSlot.allCases {
-            syphon[slot] = SyphonBridge(serverName: slot.syphonName)
+            if let bridge = SyphonBridge(serverName: slot.syphonName) {
+                syphon[slot] = bridge
+            } else {
+                failedSyphon.append(slot.syphonName)
+            }
+        }
+        if !failedSyphon.isEmpty {
+            reportLibraryFailure(
+                "Syphon output unavailable",
+                "Could not create the Syphon server(s): \(failedSyphon.joined(separator: ", ")).\n\n"
+                + "Millumin and any other Syphon client will see nothing, even though the "
+                + "camera previews in this window may still work.\n\n"
+                + "This usually means Syphon.framework could not be loaded from inside the "
+                + "app bundle, or the app was denied GPU access. Console.app shows the "
+                + "underlying error — search for \"SyphonBridge\".")
         }
 
         browser = EpocCamBrowser()
@@ -883,6 +921,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         browser.onSwap = { [weak self] in self?.handleSwap() }
+        browser.onBrowserProblem = { [weak self] reason in
+            self?.reportLibraryFailure(
+                "Cannot discover cameras",
+                "Bonjour discovery is not working — \(reason).\n\n"
+                + "The most common cause on a Mac that has not run this app before is that "
+                + "macOS has not granted it Local Network access. Check System Settings ▸ "
+                + "Privacy & Security ▸ Local Network and make sure EpocCam Viewer is "
+                + "enabled, then restart the app.\n\n"
+                + "Phones will never appear until this is resolved.")
+        }
         browser.onStatus = { [weak self] slot, msg in
             // Already dispatched to the main thread by Browser.
             guard let self else { return }

@@ -28,6 +28,11 @@ final class EpocCamBrowser {
     // Fired after the slots have been reassigned, so the viewer can move each camera's
     // cached state to the slot that camera now occupies.
     var onSwap: (() -> Void)?
+    // Raised once when discovery has been stuck long enough that it is not just a slow
+    // start. A denied Local Network permission leaves NWBrowser in .waiting or .failed
+    // forever while we quietly restart it every 5s, so the window reads "Searching…"
+    // indefinitely with nothing explaining why — the failure mode that cost an evening.
+    var onBrowserProblem: ((String) -> Void)?
     // Compressed H.264 straight from the phone, for the NDI passthrough path. Delivered on
     // the connection queue, not the main thread — it is a high-rate data path.
     var onCompressedVideo: ((CameraSlot, Data, Bool, Data?) -> Void)?
@@ -85,6 +90,11 @@ final class EpocCamBrowser {
     // that appears later can go unnoticed for ~30s. Restarting forces a fresh active query,
     // so discovery works from nothing and stays fast without depending on prior state.
     private static let kBrowserRefresh = 5.0
+    // Long enough that an ordinary slow start never trips it; short enough to be useful.
+    private static let kTroubleAfter = 12.0
+    private var troubleSince: CFAbsoluteTime = 0
+    private var troubleReason = ""
+    private var troubleReported = false
     private var lastBrowserStart: CFAbsoluteTime = 0
 
     func start() {
@@ -97,10 +107,33 @@ final class EpocCamBrowser {
     // connection that stopped delivering frames so it reconnects (to the phone's fresh
     // advertised address).
     private static let kStallTimeout = 6.0
+    // Start the clock on a problem, keeping the first reason seen; repeated state changes
+    // must not keep resetting it, or a browser that flaps never looks stuck.
+    private func noteTrouble(_ reason: String) {
+        if troubleSince == 0 {
+            troubleSince = CFAbsoluteTimeGetCurrent()
+            troubleReason = reason
+        }
+    }
+
+    private func clearTrouble() {
+        troubleSince = 0
+        troubleReported = false
+    }
+
     private func scheduleWatchdog() {
         queue.asyncAfter(deadline: .now() + Self.kRetryInterval) { [weak self] in
             guard let self else { return }
             let now = CFAbsoluteTimeGetCurrent()
+            // Report a stuck browser once, and only while nothing is connected — if a phone
+            // is streaming, discovery evidently works and the operator needs no warning.
+            if self.troubleSince > 0, !self.troubleReported,
+               self.conns.allSatisfy({ !$0.live }),
+               now - self.troubleSince > Self.kTroubleAfter {
+                self.troubleReported = true
+                let reason = self.troubleReason
+                DispatchQueue.main.async { self.onBrowserProblem?(reason) }
+            }
             for mc in self.conns where mc.everLive && !mc.dropped {
                 if now - mc.lastActivity > Self.kStallTimeout {
                     NSLog("EpocCam: no frames for %.0fs on %@ – dropping stalled connection",
@@ -255,10 +288,14 @@ final class EpocCamBrowser {
             switch state {
             case .failed(let err):
                 NSLog("EpocCam: browser failed: %@ – restarting in 5s", err.localizedDescription)
+                self.noteTrouble("the discovery browser failed: \(err.localizedDescription)")
                 self.browser = nil
                 self.queue.asyncAfter(deadline: .now() + 5.0) { [weak self] in self?.startBrowser() }
             case .waiting(let err):
                 NSLog("EpocCam: browser waiting: %@", err.localizedDescription)
+                self.noteTrouble("the discovery browser is stuck waiting: \(err.localizedDescription)")
+            case .ready:
+                self.clearTrouble()
             default:
                 break
             }
